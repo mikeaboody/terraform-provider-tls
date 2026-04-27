@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -50,15 +51,42 @@ func (r *selfSignedCertResource) Schema(_ context.Context, req resource.SchemaRe
 		Attributes: map[string]schema.Attribute{
 			// Required attributes
 			"private_key_pem": schema.StringAttribute{
-				Required: true,
+				Optional: true,
 				PlanModifiers: []planmodifier.String{
-					requireReplaceIfStateContainsPEMString(),
+					requireReplaceIfStateContainsPEMStringUnlessWriteOnly("private_key_pem_wo"),
 				},
 				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(
+						path.MatchRoot("private_key_pem"),
+						path.MatchRoot("private_key_pem_wo"),
+					),
+				},
 				Description: "Private key in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format, " +
 					"that the certificate will belong to. " +
 					"This can be read from a separate file using the [`file`](https://www.terraform.io/language/functions/file) " +
-					"interpolation function. ",
+					"interpolation function. This is _mutually exclusive_ with `private_key_pem_wo`.",
+			},
+			"private_key_pem_wo": schema.StringAttribute{
+				Optional:  true,
+				WriteOnly: true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(
+						path.MatchRoot("private_key_pem"),
+						path.MatchRoot("private_key_pem_wo"),
+					),
+				},
+				Description: "Write-only private key in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format, " +
+					"that the certificate will belong to. This is _mutually exclusive_ with `private_key_pem`.",
+			},
+			"private_key_pem_wo_version": schema.Int64Attribute{
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+					requireReplaceIfWriteOnlyVersionChanges("private_key_pem_wo"),
+				},
+				Description: "Version value used to trigger certificate replacement when `private_key_pem_wo` changes.",
 			},
 			"validity_period_hours": schema.Int64Attribute{
 				Required: true,
@@ -227,7 +255,7 @@ func (r *selfSignedCertResource) Schema(_ context.Context, req resource.SchemaRe
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Name of the algorithm used when generating the private key provided in `private_key_pem`. ",
+				Description: "Name of the algorithm used when generating the private key provided in `private_key_pem` or `private_key_pem_wo`. ",
 			},
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -344,9 +372,19 @@ func (r *selfSignedCertResource) Create(ctx context.Context, req resource.Create
 		"selfSignedCertConfig": fmt.Sprintf("%+v", newState),
 	})
 
+	var privateKeyPEM types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("private_key_pem"), &privateKeyPEM)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("private_key_pem_wo"), &newState.PrivateKeyPEMWO)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if privateKeyPEM.IsNull() || privateKeyPEM.IsUnknown() {
+		privateKeyPEM = newState.PrivateKeyPEMWO
+	}
+
 	// Parse the Private Key PEM
 	tflog.Debug(ctx, "Parsing private key PEM")
-	prvKey, algorithm, err := parsePrivateKeyPEM([]byte(newState.PrivateKeyPEM.ValueString()))
+	prvKey, algorithm, err := parsePrivateKeyPEM([]byte(privateKeyPEM.ValueString()))
 	if err != nil {
 		res.Diagnostics.AddError("Failed to parse private key PEM", err.Error())
 		return

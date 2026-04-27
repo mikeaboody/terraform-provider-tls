@@ -11,10 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
+
+var pemStringRegexp = regexp.MustCompile(`^-----BEGIN [[:alpha:] ]+-----\n(.|\s)+\n-----END [[:alpha:] ]+-----\n?$`)
 
 // hashForState computes the hexadecimal representation of the SHA1 checksum of a string.
 // This is used by most resources/data-sources here to compute their Unique Identifier (ID).
@@ -57,9 +62,53 @@ func requireReplaceIfStateContainsPEMString() planmodifier.String {
 		// NOTE: If we reach this point, we know a change has been detected and that is known AND not-null
 
 		// If the value is indeed a PEM, and
-		if regexp.MustCompile(`^-----BEGIN [[:alpha:] ]+-----\n(.|\s)+\n-----END [[:alpha:] ]+-----\n?$`).MatchString(req.StateValue.ValueString()) {
+		if pemStringRegexp.MatchString(req.StateValue.ValueString()) {
 			resp.RequiresReplace = true
 			return
+		}
+	}, description, description)
+}
+
+func requireReplaceIfStateContainsPEMStringUnlessWriteOnly(writeOnlyAttribute string) planmodifier.String {
+	description := "Attribute requires replacement if it contains a PEM string and no paired write-only argument is configured"
+
+	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+		var writeOnlyValue types.String
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(writeOnlyAttribute), &writeOnlyValue)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if !writeOnlyValue.IsNull() && !writeOnlyValue.IsUnknown() {
+			return
+		}
+
+		if pemStringRegexp.MatchString(req.StateValue.ValueString()) {
+			resp.RequiresReplace = true
+		}
+	}, description, description)
+}
+
+func requireReplaceIfWriteOnlyVersionChanges(writeOnlyAttribute string) planmodifier.Int64 {
+	description := "Attribute requires replacement when the paired write-only argument version changes"
+
+	return int64planmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
+		var writeOnlyValue types.String
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(writeOnlyAttribute), &writeOnlyValue)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if writeOnlyValue.IsNull() || writeOnlyValue.IsUnknown() {
+			return
+		}
+
+		if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+			return
+		}
+
+		if req.StateValue.ValueInt64() != req.PlanValue.ValueInt64() {
+			resp.RequiresReplace = true
 		}
 	}, description, description)
 }

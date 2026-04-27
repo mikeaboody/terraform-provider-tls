@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -57,13 +58,42 @@ func (r *locallySignedCertResource) Schema(_ context.Context, req resource.Schem
 					"in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format.",
 			},
 			"ca_private_key_pem": schema.StringAttribute{
-				Required: true,
+				Optional: true,
 				PlanModifiers: []planmodifier.String{
-					requireReplaceIfStateContainsPEMString(),
+					requireReplaceIfStateContainsPEMStringUnlessWriteOnly("ca_private_key_pem_wo"),
 				},
 				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(
+						path.MatchRoot("ca_private_key_pem"),
+						path.MatchRoot("ca_private_key_pem_wo"),
+					),
+				},
 				Description: "Private key of the Certificate Authority (CA) used to sign the certificate, " +
-					"in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format.",
+					"in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format. " +
+					"This is _mutually exclusive_ with `ca_private_key_pem_wo`.",
+			},
+			"ca_private_key_pem_wo": schema.StringAttribute{
+				Optional:  true,
+				WriteOnly: true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(
+						path.MatchRoot("ca_private_key_pem"),
+						path.MatchRoot("ca_private_key_pem_wo"),
+					),
+				},
+				Description: "Write-only private key of the Certificate Authority (CA) used to sign the certificate, " +
+					"in [PEM (RFC 1421)](https://datatracker.ietf.org/doc/html/rfc1421) format. " +
+					"This is _mutually exclusive_ with `ca_private_key_pem`.",
+			},
+			"ca_private_key_pem_wo_version": schema.Int64Attribute{
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+					requireReplaceIfWriteOnlyVersionChanges("ca_private_key_pem_wo"),
+				},
+				Description: "Version value used to trigger certificate replacement when `ca_private_key_pem_wo` changes.",
 			},
 			"cert_request_pem": schema.StringAttribute{
 				Required: true,
@@ -194,7 +224,7 @@ func (r *locallySignedCertResource) Schema(_ context.Context, req resource.Schem
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Name of the algorithm used when generating the private key provided in `ca_private_key_pem`. ",
+				Description: "Name of the algorithm used when generating the private key provided in `ca_private_key_pem` or `ca_private_key_pem_wo`. ",
 			},
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -231,9 +261,19 @@ func (r *locallySignedCertResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
+	var caPrivateKeyPEM types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("ca_private_key_pem"), &caPrivateKeyPEM)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("ca_private_key_pem_wo"), &newState.CAPrivateKeyPEMWO)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if caPrivateKeyPEM.IsNull() || caPrivateKeyPEM.IsUnknown() {
+		caPrivateKeyPEM = newState.CAPrivateKeyPEMWO
+	}
+
 	// Parse the CA Private Key PEM
 	tflog.Debug(ctx, "Parsing CA private key PEM")
-	caPrvKey, algorithm, err := parsePrivateKeyPEM([]byte(newState.CAPrivateKeyPEM.ValueString()))
+	caPrvKey, algorithm, err := parsePrivateKeyPEM([]byte(caPrivateKeyPEM.ValueString()))
 	if err != nil {
 		res.Diagnostics.AddError("Failed to parse CA private key PEM", err.Error())
 		return
